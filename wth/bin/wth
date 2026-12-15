@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+# wth: keep git worktrees reusable. Herdr (or you) creates the worktree and the
+# branch; wth sets it up, hands it a new branch later, and frees it again.
+#
+#   wth adopt   [--quiet] [path]          copy .worktreeinclude files, make the scratch folder
+#                                         --quiet: for session hooks. Silent exit 0 outside a linked worktree
+#                                         or on a free one, and prints only when it copied or created something.
+#   wth start   <branch> [path]           branch a free (detached) worktree from the remote default branch
+#   wth release [path] [--force] [--discard-scratch]
+#                                         detach at the remote default branch, delete the local branch,
+#                                         archive the scratch folder
+#   wth status  [path]                    free | busy, branch, dirty
+#   wth scratch [path]                    print the scratch folder of the worktree's current branch
+#   wth scratch --shared [path]           print <scratch_dir>/<repo>/_shared (any checkout, made if missing)
+#   wth scratch --global                  print <scratch_dir>/_shared (every repo, made if missing)
+#   wth scratch prune [--older-than <N>d] [--yes]
+#                                         list archive entries and shared files older than N days
+#                                         (default 42) with sizes; --yes deletes them
+#
+# Config: ${XDG_CONFIG_HOME:-~/.config}/wth/config, lines of key=value:
+#   scratch_dir   live scratch, <scratch_dir>/<repo>/<branch, / turned into ->
+#                 (default ${XDG_DATA_HOME:-~/.local/share}/wth/scratch)
+#   archive_dir   where released scratch goes (default <scratch_dir>/_archive)
+#   on_release    archive | keep | delete   (default archive)
+# Env overrides: WTH_CONFIG_DIR, WTH_SCRATCH_DIR, WTH_ARCHIVE_DIR, WTH_ON_RELEASE.
+#
+# Hooks: executables in <config dir>/hooks/<name> or <config dir>/hooks/<name>.d/*.
+#   merged-check <branch> <tip>   exit 0 merged, 1 not merged, 2 unknown (default: unknown)
+#   post-start   <path> <branch>
+#   post-release <path> <old-branch> <old-tip> <archive-path or "">
+# All hooks also get WTH_REPO, WTH_PATH, WTH_BRANCH, WTH_TIP, WTH_ARCHIVE in the environment.
+#
+# When run in Herdr ($HC_TERMINAL_ID and herdr-app, jq available) start sets the space label to
+# the branch without its first segment and release resets it. Otherwise that is skipped.
+set -uo pipefail
+
+die() { echo "wth: $*" >&2; exit 1; }
+warn() { echo "wth: $*" >&2; }
+
+cfg_dir="${WTH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/wth}"
+cfg_get() { [ -f "$cfg_dir/config" ] && sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$cfg_dir/config" | tail -1 | sed 's/[[:space:]]*$//'; }
+expand() { case "$1" in "~") echo "$HOME";; "~/"*) echo "$HOME/${1#\~/}";; *) echo "$1";; esac; }
+scratch_root=$(expand "${WTH_SCRATCH_DIR:-$(cfg_get scratch_dir)}")
+scratch_root="${scratch_root:-${XDG_DATA_HOME:-$HOME/.local/share}/wth/scratch}"
+archive_root=$(expand "${WTH_ARCHIVE_DIR:-$(cfg_get archive_dir)}")
+archive_root="${archive_root:-$scratch_root/_archive}"
+on_release="${WTH_ON_RELEASE:-$(cfg_get on_release)}"; on_release="${on_release:-archive}"
+case "$on_release" in archive|keep|delete) ;; *) die "on_release must be archive, keep or delete";; esac
+
+# --- helpers -------------------------------------------------------------------------------
+resolve_any() { # sets wt (top level of any checkout) and repo (folder name of the main checkout)
+  local p="${1:-$PWD}"
+  wt=$(git -C "$p" rev-parse --show-toplevel 2>/dev/null) || die "not a git checkout: $p"
+  local common; common=$(cd "$wt" && cd "$(git rev-parse --git-common-dir)" && pwd)
+  case "$common" in */.bare|*/.git) repo=$(basename "$(dirname "$common")");; *) repo=$(basename "$common" .git);; esac
+}
+resolve() { # like resolve_any, but only for linked worktrees
+  resolve_any "${1:-}"
+  [ "$(git -C "$wt" rev-parse --git-dir)" != "$(git -C "$wt" rev-parse --git-common-dir)" ] \
+    || die "$wt is the main checkout, not a worktree"
+}
+g() { git -C "$wt" "$@"; }
+default_branch() { local d; d=$(g symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##'); echo "${d:-main}"; }
+fetch_default() {
+  GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o ConnectTimeout=10 -o BatchMode=yes}" \
+    timeout 60 git -C "$wt" fetch origin "$1" >/dev/null 2>&1 || warn "fetch failed, using the existing origin/$1"
+  g rev-parse --verify -q "origin/$1" >/dev/null || die "no origin/$1"
+}
+scratch_path() { # <branch>
+  local n; n=$(slug "$1"); [ "$n" != _shared ] || n=branch-_shared
+  echo "$scratch_root/$repo/$n"
+}
+slug() { echo "$1" | tr -c 'A-Za-z0-9._\n-' '-' | sed 's/^-*//; s/-*$//'; }
+
+run_hook() { # name args...
+  local name="$1"; shift; local f
+  for f in "$cfg_dir/hooks/$name" "$cfg_dir/hooks/$name.d/"*; do
+    [ -f "$f" ] && [ -x "$f" ] || continue
+    WTH_REPO="$repo" WTH_PATH="$wt" WTH_BRANCH="${hook_branch:-}" WTH_TIP="${hook_tip:-}" WTH_ARCHIVE="${hook_archive:-}" "$f" "$@" \
+      || warn "hook $(basename "$f") exited $?"
+  done
+}
+
+set_label() { # "" resets to Herdr's own name
+  [ -n "${HC_TERMINAL_ID:-}" ] && command -v herdr-app >/dev/null && command -v jq >/dev/null || return 0
+  local id; id=$(herdr-app ls 2>/dev/null | jq -r --arg t "$HC_TERMINAL_ID" \
+    '.spaces[] | select([.tabs[].terminals[].terminal] | index($t)) | .id' | head -1)
+  [ -n "$id" ] || return 0
+  herdr-app do space.rename --id "$id" --name "$1" >/dev/null 2>&1 || true
+}
+
+# --- adopt ---------------------------------------------------------------------------------
+cmd_adopt() {
+  local quiet=0 path="" a
+  for a in "$@"; do case "$a" in --quiet) quiet=1;; *) path="$a";; esac; done
+  if [ "$quiet" -eq 1 ]; then
+    # Never fail a session: stay silent unless this is a linked worktree on a branch.
+    ( resolve "$path" ) >/dev/null 2>&1 || return 0
+    resolve "$path"
+    [ -n "$(g symbolic-ref --short -q HEAD || true)" ] || return 0
+  else
+    resolve "$path"
+  fi
+  local main; main=$(cd "$wt" && cd "$(git rev-parse --git-common-dir)" && cd .. && pwd)
+  local copied=0 f
+  if [ -f "$main/.worktreeinclude" ] && [ "$main" != "$wt" ]; then
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      git -C "$main" check-ignore -q -- "$f" || continue            # only files git ignores
+      [ -e "$wt/$f" ] && continue                                   # never overwrite
+      mkdir -p "$wt/$(dirname "$f")" && cp -p "$main/$f" "$wt/$f" && copied=$((copied+1))
+    done < <(git -C "$main" ls-files -o -i --exclude-from=.worktreeinclude)
+  fi
+  local br; br=$(g symbolic-ref --short -q HEAD || true) sc="" made=0
+  if [ -n "$br" ]; then sc=$(scratch_path "$br"); [ -d "$sc" ] || made=1; mkdir -p "$sc"; fi
+  if [ "$quiet" -eq 1 ] && [ "$copied" -eq 0 ] && [ "$made" -eq 0 ]; then return 0; fi
+  echo "wth adopted this worktree: $copied file(s) copied${sc:+, scratch $sc}"
+}
+
+# --- start ---------------------------------------------------------------------------------
+cmd_start() {
+  local br="${1:-}"; [ -n "$br" ] || die "usage: wth start <branch> [path]"
+  resolve "${2:-}"
+  local cur; cur=$(g symbolic-ref --short -q HEAD || true)
+  [ -z "$cur" ] || die "worktree is on branch $cur; release it first (wth release)"
+  [ -z "$(g status --porcelain --untracked-files=no)" ] || die "uncommitted changes"
+  git -C "$wt" show-ref --verify -q "refs/heads/$br" && die "branch $br already exists"
+  local d; d=$(default_branch); fetch_default "$d"
+  g switch --no-track -c "$br" "origin/$d" >/dev/null || die "switch failed"
+  cmd_adopt "$wt"
+  set_label "${br#*/}"
+  hook_branch="$br"; hook_tip=$(g rev-parse HEAD); run_hook post-start "$wt" "$br"
+  echo "on $br from origin/$d at $wt"
+}
+
+# --- release -------------------------------------------------------------------------------
+cmd_release() {
+  local force=0 discard=0 path="" a
+  for a in "$@"; do case "$a" in --force) force=1;; --discard-scratch) discard=1;; *) path="$a";; esac; done
+  resolve "$path"
+  local br; br=$(g symbolic-ref --short -q HEAD || true)
+  [ -n "$br" ] || { echo "already free (detached), nothing to release"; return 0; }
+  local d; d=$(default_branch); fetch_default "$d"
+
+  local sc; sc=$(scratch_path "$br")
+  local tip dirty others unique merged="unknown" problems=()
+  tip=$(g rev-parse HEAD)
+  dirty=$(g status --porcelain --untracked-files=no)
+  others=$(g for-each-ref --format='%(refname)' refs/heads refs/remotes | grep -vx "refs/heads/$br" | grep -v '/HEAD$')
+  # shellcheck disable=SC2086
+  unique=$(g rev-list --count "$br" --not $others)
+  hook_branch="$br"; hook_tip="$tip"
+  if [ "$unique" -gt 0 ]; then
+    local h="$cfg_dir/hooks/merged-check"
+    if [ -x "$h" ]; then
+      WTH_REPO="$repo" WTH_PATH="$wt" WTH_BRANCH="$br" WTH_TIP="$tip" "$h" "$br" "$tip"
+      case $? in 0) merged=yes;; 1) merged=no;; *) merged=unknown;; esac
+    fi
+  fi
+  [ -z "$dirty" ] || problems+=("uncommitted changes: $(echo "$dirty" | wc -l | tr -d ' ') file(s)")
+  { [ "$unique" -gt 0 ] && [ "$merged" != "yes" ]; } \
+    && problems+=("$unique commit(s) on no other branch or remote (merged: $merged)")
+  if [ "${#problems[@]}" -gt 0 ] && [ "$force" -ne 1 ]; then
+    printf 'wth: refusing, %s\n' "${problems[@]}" >&2
+    echo "wth: re-run with --force to discard them" >&2
+    exit 2
+  fi
+  [ "${#problems[@]}" -eq 0 ] || printf 'forcing past: %s\n' "${problems[@]}" >&2
+
+  if [ "$force" -eq 1 ]; then g switch --detach --discard-changes "origin/$d" >/dev/null || die "switch failed"
+  else g switch --detach "origin/$d" >/dev/null || die "switch failed"; fi
+  if [ "$force" -eq 1 ]; then g branch -D "$br" >/dev/null; else g branch -d "$br" >/dev/null 2>&1 || g branch -D "$br" >/dev/null; fi
+
+  # scratch
+  local archived=""
+  local mode="$on_release"; [ "$discard" -eq 1 ] && mode=delete
+  if [ -d "$sc" ]; then
+    if [ -z "$(ls -A "$sc")" ]; then rmdir "$sc"
+    else case "$mode" in
+      archive)
+        local dest="$archive_root/$repo/$(slug "$br")-$(date +%Y-%m-%d)" n=1
+        while [ -e "$dest" ]; do n=$((n+1)); dest="$archive_root/$repo/$(slug "$br")-$(date +%Y-%m-%d)-$n"; done
+        mkdir -p "$(dirname "$dest")" && mv "$sc" "$dest" || die "could not archive scratch to $dest"
+        printf 'branch=%s\ntip=%s\nmerged=%s\ndate=%s\n' "$br" "$tip" "$merged" "$(date +%Y-%m-%dT%H:%M:%S)" > "$dest/.wth-release"
+        archived="$dest";;
+      delete) rm -rf "$sc";;
+      keep) ;;
+    esac; fi
+  fi
+
+  set_label ""
+  hook_archive="$archived"; run_hook post-release "$wt" "$br" "$tip" "$archived"
+  echo "released $wt: detached at origin/$d ($(g rev-parse --short HEAD)); branch $br deleted (was ${tip:0:8})"
+  [ -z "$archived" ] || echo "scratch archived to $archived"
+  local u; u=$(g ls-files --others --exclude-standard | wc -l | tr -d ' ')
+  [ "$u" = 0 ] || echo "note: $u untracked file(s) left in place"
+}
+
+# --- status --------------------------------------------------------------------------------
+cmd_status() {
+  resolve "${1:-}"
+  local br; br=$(g symbolic-ref --short -q HEAD || true)
+  local dirty=clean; [ -z "$(g status --porcelain --untracked-files=no)" ] || dirty=dirty
+  if [ -z "$br" ]; then echo "free $dirty"; else echo "busy $br $dirty"; fi
+}
+
+human() { awk -v k="$1" 'BEGIN{ if (k<1024) printf "%dK", k; else if (k<1048576) printf "%.1fM", k/1024; else printf "%.1fG", k/1048576 }'; }
+
+cmd_scratch_prune() {
+  local days=42 yes=0
+  while [ $# -gt 0 ]; do case "$1" in
+    --older-than) days="${2:-}"; days="${days%d}"; shift 2;;
+    --yes) yes=1; shift;;
+    *) die "usage: wth scratch prune [--older-than <N>d] [--yes]";; esac; done
+  case "$days" in ''|*[!0-9]*) die "--older-than needs a number of days";; esac
+  local mins=$((days*1440)) items=() kinds=() e total=0 k
+  # archive entries: <archive>/<repo>/<entry>
+  if [ -d "$archive_root" ]; then
+    while IFS= read -r e; do items+=("$e"); kinds+=(dir); done \
+      < <(find "$archive_root" -mindepth 2 -maxdepth 2 -type d -mmin +"$mins" 2>/dev/null | sort)
+  fi
+  # shared files: <scratch>/_shared and <scratch>/<repo>/_shared
+  local sh
+  for sh in "$scratch_root/_shared" "$scratch_root"/*/_shared; do
+    [ -d "$sh" ] || continue
+    while IFS= read -r e; do items+=("$e"); kinds+=(file); done \
+      < <(find "$sh" -type f -mmin +"$mins" 2>/dev/null | sort)
+  done
+  if [ "${#items[@]}" -eq 0 ]; then echo "nothing older than $days days"; return 0; fi
+  local i
+  for i in "${!items[@]}"; do
+    k=$(du -sk "${items[$i]}" | cut -f1); total=$((total+k))
+    printf '%8s  %s\n' "$(human "$k")" "${items[$i]}"
+  done
+  printf '%8s  total, %d item(s) older than %s days\n' "$(human "$total")" "${#items[@]}" "$days"
+  if [ "$yes" -ne 1 ]; then echo "dry run: add --yes to delete"; return 0; fi
+  for i in "${!items[@]}"; do
+    if [ "${kinds[$i]}" = dir ]; then rm -rf "${items[$i]}"; else rm -f "${items[$i]}"; fi
+  done
+  for sh in "$scratch_root/_shared" "$scratch_root"/*/_shared; do
+    [ -d "$sh" ] && find "$sh" -mindepth 1 -type d -empty -delete 2>/dev/null
+  done
+  # empty per-repo folders left in the archive
+  [ -d "$archive_root" ] && find "$archive_root" -mindepth 1 -maxdepth 1 -type d -empty -delete 2>/dev/null
+  echo "deleted"
+}
+
+cmd_scratch() {
+  local mode=branch path=""
+  case "${1:-}" in prune) shift; cmd_scratch_prune "$@"; return;; esac
+  while [ $# -gt 0 ]; do case "$1" in
+    --shared) mode=shared; shift;; --global) mode=global; shift;; *) path="$1"; shift;; esac; done
+  local out
+  case "$mode" in
+    global) out="$scratch_root/_shared";;
+    shared) resolve_any "$path"; out="$scratch_root/$repo/_shared";;
+    branch) resolve "$path"
+      local br; br=$(g symbolic-ref --short -q HEAD || true)
+      [ -n "$br" ] || die "worktree is free (detached), no scratch folder"
+      out=$(scratch_path "$br");;
+  esac
+  mkdir -p "$out" || die "could not create $out"
+  echo "$out"
+}
+
+cmd="${1:-}"; [ $# -gt 0 ] && shift
+case "$cmd" in
+  adopt) cmd_adopt "$@";; start) cmd_start "$@";; release) cmd_release "$@";; status) cmd_status "$@";; scratch) cmd_scratch "$@";;
+  ""|-h|--help|help) sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//';;
+  *) die "unknown command: $cmd (adopt, start, release, status, scratch)";;
+esac
