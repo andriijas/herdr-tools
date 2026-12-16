@@ -80,4 +80,20 @@ no "prune ignores new shared file" grep -q new.txt <<<"$out"; t "dry run deletes
 no "old archive deleted" test -e "$old_arch"
 t "prune with nothing left" grep -q nothing <<<"$("$wth" scratch prune)"
 
+# The fetched base tracks a path that was ignored in the detached worktree.
+previous_head=$(git -C "$wt" rev-parse HEAD)
+(
+  set -e
+  printf 'local configuration\n' > "$wt/.env"
+  printf 'upstream configuration\n' > .env
+  git add -f .env
+  git commit -qm 'Track .env upstream'
+  git push -q origin main
+) || exit 1
+no "start refuses to overwrite an ignored file" "$wth" start feat/ignored-collision "$wt"
+t "ignored file preserved" test "$(cat "$wt/.env")" = 'local configuration'
+t "checkout still detached at the previous commit" test "$(git -C "$wt" rev-parse HEAD)" = "$previous_head"
+t "checkout remains free" test "$("$wth" status "$wt")" = 'free clean'
+no "no branch created on collision" git -C "$wt" show-ref --verify -q refs/heads/feat/ignored-collision
+
 echo "$pass passed, $fail failed"; [ "$fail" -eq 0 ]

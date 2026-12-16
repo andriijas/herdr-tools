@@ -126,7 +126,7 @@ cmd_start() {
   [ -z "$(g status --porcelain --untracked-files=no)" ] || die "uncommitted changes"
   git -C "$wt" show-ref --verify -q "refs/heads/$br" && die "branch $br already exists"
   local d; d=$(default_branch); fetch_default "$d"
-  g switch --no-track -c "$br" "origin/$d" >/dev/null || die "switch failed"
+  g switch --no-track --no-overwrite-ignore -c "$br" "origin/$d" >/dev/null || die "switch failed"
   cmd_adopt "$wt"
   set_label "${br#*/}"
   hook_branch="$br"; hook_tip=$(g rev-parse HEAD); run_hook post-start "$wt" "$br"

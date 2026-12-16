@@ -5,7 +5,7 @@ Keep git worktrees reusable. You (or Herdr's New worktree dialog) create the wor
 | Command | What it does |
 | --- | --- |
 | `wth adopt [path]` | Copies the files `.worktreeinclude` lists (gitignore syntax, only files git ignores, never overwriting) and makes the scratch folder of the current branch. Safe to repeat. |
-| `wth start <branch> [path]` | Branches a free (detached) worktree from the freshly fetched remote default branch, then adopts it. |
+| `wth start <branch> [path]` | Fetches the remote default branch, creates a branch in a free (detached) worktree, then adopts it. If fetching fails, uses the existing remote-tracking ref when available. Refuses to overwrite ignored files. |
 | `wth release [path] [--force] [--discard-scratch]` | Detaches at the remote default branch, deletes the local branch and archives the scratch folder. Refuses a dirty tree, or commits found on no other branch or remote, unless the `merged-check` hook says the branch is merged. `--force` discards both. |
 | `wth status [path]` | `free` or `busy <branch>`, then `clean` or `dirty`. |
 | `wth scratch [path]` | Prints the scratch folder of the worktree's current branch, for hand-over notes and permission grants. |

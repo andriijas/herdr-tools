@@ -12,8 +12,9 @@ Check the state: `wth status`.
   scratch folder, and is safe to repeat. Say if there was nothing to copy.
 - **`free`:** the worktree is detached. A branch name is needed: use the one given, or
   follow the naming convention in the project instructions or given by the user.
-  Ask once if there is no convention. Run `wth start <branch>`. It branches from the freshly
-  fetched remote default branch.
+  Ask once if there is no convention. Run `wth start <branch>`. It fetches the
+  remote default branch and uses the existing remote-tracking ref if the fetch
+  fails. If an ignored file would be overwritten, report the collision and stop.
 
 Report the branch, the worktree path and the scratch folder. Install dependencies only
 when the user is about to run code.
