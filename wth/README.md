@@ -6,7 +6,7 @@ Keep git worktrees reusable. You (or Herdr's New worktree dialog) create the wor
 | --- | --- |
 | `wth adopt [path]` | Copies the files `.worktreeinclude` lists (gitignore syntax, only files git ignores, never overwriting) and makes the scratch folder of the current branch. Safe to repeat. |
 | `wth start <branch> [path]` | Fetches the remote default branch, creates a branch in a free (detached) worktree, then adopts it. If fetching fails, uses the existing remote-tracking ref when available. Refuses to overwrite ignored files. |
-| `wth release [path] [--force] [--discard-scratch]` | Detaches at the remote default branch, deletes the local branch and archives the scratch folder. Refuses a dirty tree, or commits found on no other branch or remote, unless the `merged-check` hook says the branch is merged. `--force` discards both. |
+| `wth release [path] [--force] [--discard-scratch]` | Detaches at the remote default branch, deletes the local branch and archives the scratch folder. Refuses a dirty tree, or commits found on no other branch or remote, unless the `merged-check` hook says the branch is merged. Normal release refuses to overwrite ignored files. `--force` discards changes and bypasses these checks. |
 | `wth status [path]` | `free` or `busy <branch>`, then `clean` or `dirty`. |
 | `wth scratch [path]` | Prints the scratch folder of the worktree's current branch, for hand-over notes and permission grants. |
 | `wth scratch --shared [path]` | Prints `<scratch_dir>/<repo>/_shared`, a hand-over folder for every branch of the repo. Works in any checkout, including the main one and free worktrees. Made if missing. The consuming session picks its own file names. |

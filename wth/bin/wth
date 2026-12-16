@@ -9,6 +9,7 @@
 #   wth release [path] [--force] [--discard-scratch]
 #                                         detach at the remote default branch, delete the local branch,
 #                                         archive the scratch folder
+#                                         normal release refuses to overwrite ignored files
 #   wth status  [path]                    free | busy, branch, dirty
 #   wth scratch [path]                    print the scratch folder of the worktree's current branch
 #   wth scratch --shared [path]           print <scratch_dir>/<repo>/_shared (any checkout, made if missing)
@@ -168,7 +169,7 @@ cmd_release() {
   [ "${#problems[@]}" -eq 0 ] || printf 'forcing past: %s\n' "${problems[@]}" >&2
 
   if [ "$force" -eq 1 ]; then g switch --detach --discard-changes "origin/$d" >/dev/null || die "switch failed"
-  else g switch --detach "origin/$d" >/dev/null || die "switch failed"; fi
+  else g switch --detach --no-overwrite-ignore "origin/$d" >/dev/null || die "switch failed"; fi
   if [ "$force" -eq 1 ]; then g branch -D "$br" >/dev/null; else g branch -d "$br" >/dev/null 2>&1 || g branch -D "$br" >/dev/null; fi
 
   # scratch

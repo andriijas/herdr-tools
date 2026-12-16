@@ -96,4 +96,22 @@ t "checkout still detached at the previous commit" test "$(git -C "$wt" rev-pars
 t "checkout remains free" test "$("$wth" status "$wt")" = 'free clean'
 no "no branch created on collision" git -C "$wt" show-ref --verify -q refs/heads/feat/ignored-collision
 
+# A normal release must leave the branch and scratch in place on the same collision.
+git -C "$wt" switch -qc feat/release-collision "$previous_head" || exit 1
+"$wth" adopt "$wt" >/dev/null || exit 1
+release_scratch=$("$wth" scratch "$wt") || exit 1
+printf 'handoff\n' > "$release_scratch/notes"
+no "release refuses to overwrite an ignored file" "$wth" release "$wt"
+t "release preserves the ignored file" test "$(cat "$wt/.env")" = 'local configuration'
+t "release keeps the original branch checked out" test "$(git -C "$wt" symbolic-ref --short HEAD)" = 'feat/release-collision'
+t "release keeps live scratch on collision" test -f "$release_scratch/notes"
+
+# Retry once the owner has moved the local file out of the way, then reuse the worktree.
+mv "$wt/.env" "$root/saved.env" || exit 1
+t "release works after the collision is resolved" "$wth" release "$wt"
+t "release archives the old branch scratch" grep -qx handoff "$root"/archive/app/feat-release-collision-*/notes
+t "start reuses the released worktree" "$wth" start feat/next-issue "$wt"
+t "new branch starts at the updated default branch" test "$(git -C "$wt" rev-parse HEAD)" = "$(git rev-parse main)"
+t "new branch contains the upstream file" test "$(cat "$wt/.env")" = 'upstream configuration'
+
 echo "$pass passed, $fail failed"; [ "$fail" -eq 0 ]
