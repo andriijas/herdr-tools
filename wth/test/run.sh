@@ -114,4 +114,35 @@ t "start reuses the released worktree" "$wth" start feat/next-issue "$wt"
 t "new branch starts at the updated default branch" test "$(git -C "$wt" rev-parse HEAD)" = "$(git rev-parse main)"
 t "new branch contains the upstream file" test "$(cat "$wt/.env")" = 'upstream configuration'
 
+# A task key keeps one directory across branches and releases.
+task="$root/scratch/app/TICKET-42"
+mkdir -p "$task" || exit 1
+printf 'ticket notes\n' > "$task/notes"
+t "bind a task key to the current branch" "$wth" adopt --scratch-key TICKET-42 "$wt"
+t "branch scratch resolves to the task directory" test "$("$wth" scratch "$wt")" = "$task"
+t "look up the task from the main checkout" test "$("$wth" scratch path TICKET-42 "$root/app")" = "$task"
+no "reject changing the task key of an adopted branch" "$wth" adopt --scratch-key TICKET-43 "$wt"
+no "reject discarding task scratch through release" "$wth" release "$wt" --discard-scratch
+t "release leaves task scratch in place" "$wth" release "$wt"
+t "task notes survive release" grep -qx 'ticket notes' "$task/notes"
+t "an unkeyed branch can share the directory name" "$wth" start TICKET-42 "$wt"
+t "unkeyed release also preserves marked task scratch" "$wth" release "$wt"
+t "marked task notes survive unkeyed release" grep -qx 'ticket notes' "$task/notes"
+no "invalid task key cannot start a branch" "$wth" start feat/invalid-key --scratch-key ../bad "$wt"
+t "task can continue on a different branch" "$wth" start feat/continue --scratch-key TICKET-42 "$wt"
+t "another branch resolves the same task" test "$("$wth" scratch "$wt")" = "$task"
+t "second release retains task scratch" "$wth" release "$wt"
+t "task archive preview works without a branch" "$wth" scratch archive TICKET-42 "$wt" --check
+t "preview leaves the task directory in place" test -d "$task"
+mkdir "$task-finalized" || exit 1
+no "archive refuses an existing target" "$wth" scratch archive TICKET-42 "$wt"
+t "archive collision preserves the source" test -f "$task/notes"
+t "archive collision does not nest source" test ! -e "$task-finalized/TICKET-42"
+rmdir "$task-finalized" || exit 1
+t "archive task from detached checkout" "$wth" scratch archive TICKET-42 "$wt"
+t "archived notes are preserved" grep -qx 'ticket notes' "$task-finalized/notes"
+t "archive is repeatable" "$wth" scratch archive TICKET-42 "$root/app"
+no "archived key cannot accidentally recreate task scratch" "$wth" start feat/reopen --scratch-key TICKET-42 "$wt"
+t "archived key leaves worktree free" test "$("$wth" status "$wt")" = "free clean"
+
 echo "$pass passed, $fail failed"; [ "$fail" -eq 0 ]

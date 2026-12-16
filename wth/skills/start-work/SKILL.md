@@ -5,7 +5,9 @@ description: Set up a worktree for new work. Use for "/start-work [branch]", or 
 
 # Start work in a worktree
 
-Check the state: `wth status`.
+Check the state with `wth status`. If the caller provides a scratch key,
+pass `--scratch-key <key>` to `wth adopt` or `wth start`. This keeps scratch
+with the task across branches.
 
 - **`busy <branch>`:** the worktree is already on a branch (made by Herdr's New worktree
   dialog, say). Run `wth adopt`. It copies the files `.worktreeinclude` lists and makes the

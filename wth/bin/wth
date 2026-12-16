@@ -2,10 +2,10 @@
 # wth: keep git worktrees reusable. Herdr (or you) creates the worktree and the
 # branch; wth sets it up, hands it a new branch later, and frees it again.
 #
-#   wth adopt   [--quiet] [path]          copy .worktreeinclude files, make the scratch folder
+#   wth adopt   [--quiet] [--scratch-key <key>] [path]          copy .worktreeinclude files, make the scratch folder
 #                                         --quiet: for session hooks. Silent exit 0 outside a linked worktree
 #                                         or on a free one, and prints only when it copied or created something.
-#   wth start   <branch> [path]           branch a free (detached) worktree from the remote default branch
+#   wth start   <branch> [--scratch-key <key>] [path]           branch a free (detached) worktree from the remote default branch
 #   wth release [path] [--force] [--discard-scratch]
 #                                         detach at the remote default branch, delete the local branch,
 #                                         archive the scratch folder
@@ -14,6 +14,9 @@
 #   wth scratch [path]                    print the scratch folder of the worktree's current branch
 #   wth scratch --shared [path]           print <scratch_dir>/<repo>/_shared (any checkout, made if missing)
 #   wth scratch --global                  print <scratch_dir>/_shared (every repo, made if missing)
+#   wth scratch path <key> [path] [--root <dir>]     print the scratch path for a task
+#   wth scratch archive <key> [path] [--root <dir>] [--check]
+#                                         archive task scratch as <key>-finalized (requires Python 3)
 #   wth scratch prune [--older-than <N>d] [--yes]
 #                                         list archive entries and shared files older than N days
 #                                         (default 42) with sizes; --yes deletes them
@@ -71,6 +74,22 @@ scratch_path() { # <branch>
   local n; n=$(slug "$1"); [ "$n" != _shared ] || n=branch-_shared
   echo "$scratch_root/$repo/$n"
 }
+validate_scratch_key() {
+  case "$1" in
+    ""|[!a-zA-Z0-9]*|*[!a-zA-Z0-9._-]*|*-finalized) die "invalid scratch key: $1";;
+  esac
+}
+branch_scratch_key() {
+  local result
+  g config --local --get "branch.$1.wthScratchKey" || {
+    result=$?
+    [ "$result" -eq 1 ] || die "could not read scratch key for $1"
+  }
+}
+task_scratch_path() {
+  validate_scratch_key "$1"
+  printf '%s/%s\n' "${2:-$scratch_root/$repo}" "$1"
+}
 slug() { echo "$1" | tr -c 'A-Za-z0-9._\n-' '-' | sed 's/^-*//; s/-*$//'; }
 
 run_hook() { # name args...
@@ -91,9 +110,19 @@ set_label() { # "" resets to Herdr's own name
 }
 
 # --- adopt ---------------------------------------------------------------------------------
+parse_adopt_options() {
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --quiet) quiet=1; shift;;
+      --scratch-key)
+        key=${2:-}; validate_scratch_key "$key"; shift 2;;
+      *) [ -z "$path" ] || die "unexpected argument: $1"; path=$1; shift;;
+    esac
+  done
+}
 cmd_adopt() {
-  local quiet=0 path="" a
-  for a in "$@"; do case "$a" in --quiet) quiet=1;; *) path="$a";; esac; done
+  local quiet=0 path="" key=""
+  parse_adopt_options "$@"
   if [ "$quiet" -eq 1 ]; then
     # Never fail a session: stay silent unless this is a linked worktree on a branch.
     ( resolve "$path" ) >/dev/null 2>&1 || return 0
@@ -101,6 +130,35 @@ cmd_adopt() {
     [ -n "$(g symbolic-ref --short -q HEAD || true)" ] || return 0
   else
     resolve "$path"
+  fi
+  local br current_key sc="" made=0
+  br=$(g symbolic-ref --short -q HEAD || true)
+  if [ -n "$br" ]; then
+    current_key=$(branch_scratch_key "$br") || exit 1
+    if [ -n "$key" ]; then
+      [ -z "$current_key" ] || [ "$current_key" = "$key" ] || die "branch $br already uses scratch key $current_key"
+    else
+      key=$current_key
+    fi
+    if [ -n "$key" ]; then
+      sc=$(task_scratch_path "$key") || exit 1
+      [ ! -L "$sc" ] || die "$sc is not a plain directory"
+      [ ! -e "$sc-finalized" ] && [ ! -L "$sc-finalized" ] || die "scratch key $key is already archived"
+    else
+      sc=$(scratch_path "$br")
+    fi
+    [ -d "$sc" ] || made=1
+    mkdir -p "$sc" || die "could not create $sc"
+    if [ -n "$key" ]; then
+      (set -o noclobber; : > "$sc/.wth-task") 2>/dev/null ||
+        { [ -f "$sc/.wth-task" ] && [ ! -L "$sc/.wth-task" ]; } ||
+        die "could not mark task scratch at $sc"
+      if [ -z "$current_key" ]; then
+        g config --local "branch.$br.wthScratchKey" "$key" || die "could not record scratch key for $br"
+      fi
+    fi
+  elif [ -n "$key" ]; then
+    die "a scratch key needs an attached branch"
   fi
   local main; main=$(cd "$wt" && cd "$(git rev-parse --git-common-dir)" && cd .. && pwd)
   local copied=0 f
@@ -112,23 +170,29 @@ cmd_adopt() {
       mkdir -p "$wt/$(dirname "$f")" && cp -p "$main/$f" "$wt/$f" && copied=$((copied+1))
     done < <(git -C "$main" ls-files -o -i --exclude-from=.worktreeinclude)
   fi
-  local br; br=$(g symbolic-ref --short -q HEAD || true) sc="" made=0
-  if [ -n "$br" ]; then sc=$(scratch_path "$br"); [ -d "$sc" ] || made=1; mkdir -p "$sc"; fi
   if [ "$quiet" -eq 1 ] && [ "$copied" -eq 0 ] && [ "$made" -eq 0 ]; then return 0; fi
   echo "wth adopted this worktree: $copied file(s) copied${sc:+, scratch $sc}"
 }
 
 # --- start ---------------------------------------------------------------------------------
 cmd_start() {
-  local br="${1:-}"; [ -n "$br" ] || die "usage: wth start <branch> [path]"
-  resolve "${2:-}"
+  local br="${1:-}"; [ -n "$br" ] || die "usage: wth start <branch> [--scratch-key <key>] [path]"
+  shift
+  local quiet=0 path="" key="" sc
+  parse_adopt_options "$@"
+  resolve "$path"
+  if [ -n "$key" ]; then
+    sc=$(task_scratch_path "$key") || exit 1
+    [ ! -L "$sc" ] && { [ ! -e "$sc" ] || [ -d "$sc" ]; } || die "$sc is not a plain directory"
+    [ ! -e "$sc-finalized" ] && [ ! -L "$sc-finalized" ] || die "scratch key $key is already archived"
+  fi
   local cur; cur=$(g symbolic-ref --short -q HEAD || true)
   [ -z "$cur" ] || die "worktree is on branch $cur; release it first (wth release)"
   [ -z "$(g status --porcelain --untracked-files=no)" ] || die "uncommitted changes"
   git -C "$wt" show-ref --verify -q "refs/heads/$br" && die "branch $br already exists"
   local d; d=$(default_branch); fetch_default "$d"
   g switch --no-track --no-overwrite-ignore -c "$br" "origin/$d" >/dev/null || die "switch failed"
-  cmd_adopt "$wt"
+  if [ -n "$key" ]; then cmd_adopt --scratch-key "$key" "$wt"; else cmd_adopt "$wt"; fi
   set_label "${br#*/}"
   hook_branch="$br"; hook_tip=$(g rev-parse HEAD); run_hook post-start "$wt" "$br"
   echo "on $br from origin/$d at $wt"
@@ -143,7 +207,12 @@ cmd_release() {
   [ -n "$br" ] || { echo "already free (detached), nothing to release"; return 0; }
   local d; d=$(default_branch); fetch_default "$d"
 
-  local sc; sc=$(scratch_path "$br")
+  local sc key; sc=$(scratch_path "$br")
+  key=$(branch_scratch_key "$br") || exit 1
+  if [ -z "$key" ] && { [ -e "$sc/.wth-task" ] || [ -L "$sc/.wth-task" ]; }; then
+    key=${sc##*/}
+  fi
+  [ -z "$key" ] || [ "$discard" -eq 0 ] || die "task scratch is shared across branches; archive it by key"
   local tip dirty others unique merged="unknown" problems=()
   tip=$(g rev-parse HEAD)
   dirty=$(g status --porcelain --untracked-files=no)
@@ -175,7 +244,7 @@ cmd_release() {
   # scratch
   local archived=""
   local mode="$on_release"; [ "$discard" -eq 1 ] && mode=delete
-  if [ -d "$sc" ]; then
+  if [ -z "$key" ] && [ -d "$sc" ]; then
     if [ -z "$(ls -A "$sc")" ]; then rmdir "$sc"
     else case "$mode" in
       archive)
@@ -193,6 +262,7 @@ cmd_release() {
   hook_archive="$archived"; run_hook post-release "$wt" "$br" "$tip" "$archived"
   echo "released $wt: detached at origin/$d ($(g rev-parse --short HEAD)); branch $br deleted (was ${tip:0:8})"
   [ -z "$archived" ] || echo "scratch archived to $archived"
+  [ -z "$key" ] || echo "kept task scratch for $key"
   local u; u=$(g ls-files --others --exclude-standard | wc -l | tr -d ' ')
   [ "$u" = 0 ] || echo "note: $u untracked file(s) left in place"
 }
@@ -246,9 +316,75 @@ cmd_scratch_prune() {
   echo "deleted"
 }
 
+cmd_task_scratch() {
+  local mode=$1 key=${2:-} path="" root="" check=0
+  validate_scratch_key "$key"
+  shift 2
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --root) root=${2:-}; [ -n "$root" ] || die "--root needs a directory"; shift 2;;
+      --check) check=1; shift;;
+      *) [ -z "$path" ] || die "unexpected argument: $1"; path=$1; shift;;
+    esac
+  done
+  resolve_any "$path"
+  local source; source=$(task_scratch_path "$key" "$root") || exit 1
+  if [ "$mode" = path ]; then
+    printf '%s\n' "$source"
+    return
+  fi
+  command -v python3 >/dev/null || die "task scratch archiving requires Python 3"
+  python3 - "$source" "$check" <<'PY'
+import ctypes
+import os
+import sys
+from pathlib import Path
+
+source = Path(sys.argv[1])
+target = source.with_name(source.name + "-finalized")
+
+
+def fail(message):
+    sys.exit(f"wth: {message}")
+
+
+if not os.path.lexists(source):
+    if os.path.lexists(target):
+        if target.is_symlink() or not target.is_dir():
+            fail(f"{target} is not a plain directory")
+        print(f"DONE scratch is already finalized at {target}")
+    else:
+        print(f"DONE no task scratch at {source}")
+    sys.exit(0)
+if os.path.lexists(target):
+    fail(f"both {source} and {target} exist; both are preserved")
+if source.is_symlink() or not source.is_dir():
+    fail(f"{source} is not a plain directory")
+
+libc = ctypes.CDLL(None, use_errno=True)
+old, new = os.fsencode(source), os.fsencode(target)
+if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+    rename, arguments = libc.renamex_np, (old, new, 0x4)  # RENAME_EXCL
+elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+    rename, arguments = libc.renameat2, (-100, old, -100, new, 1)  # AT_FDCWD, RENAME_NOREPLACE
+else:
+    fail("an exact no-overwrite rename is unavailable on this system")
+
+if sys.argv[2] == "1":
+    print(f"WOULD rename {source} -> {target}")
+elif rename(*arguments) != 0:
+    fail(f"rename {source} -> {target} failed: {os.strerror(ctypes.get_errno())}")
+else:
+    print(f"DONE renamed {source} -> {target}")
+PY
+}
+
 cmd_scratch() {
   local mode=branch path=""
-  case "${1:-}" in prune) shift; cmd_scratch_prune "$@"; return;; esac
+  case "${1:-}" in
+    prune) shift; cmd_scratch_prune "$@"; return;;
+    path|archive) cmd_task_scratch "$@"; return;;
+  esac
   while [ $# -gt 0 ]; do case "$1" in
     --shared) mode=shared; shift;; --global) mode=global; shift;; *) path="$1"; shift;; esac; done
   local out
@@ -258,7 +394,14 @@ cmd_scratch() {
     branch) resolve "$path"
       local br; br=$(g symbolic-ref --short -q HEAD || true)
       [ -n "$br" ] || die "worktree is free (detached), no scratch folder"
-      out=$(scratch_path "$br");;
+      local key; key=$(branch_scratch_key "$br") || exit 1
+      if [ -n "$key" ]; then
+        out=$(task_scratch_path "$key") || exit 1
+        [ ! -L "$out" ] || die "$out is not a plain directory"
+        [ ! -e "$out-finalized" ] && [ ! -L "$out-finalized" ] || die "scratch key $key is already archived"
+      else
+        out=$(scratch_path "$br")
+      fi;;
   esac
   mkdir -p "$out" || die "could not create $out"
   echo "$out"
